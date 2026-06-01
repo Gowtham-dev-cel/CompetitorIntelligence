@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+*.pyc
+__pycache__/
+.vscode/
+.idea/
+*.swp
+*.log
+logs/
+docker-compose.override.yml
+docker-compose.yml
+Makefile
+tests/
+.coverage
+.pytest_cache
