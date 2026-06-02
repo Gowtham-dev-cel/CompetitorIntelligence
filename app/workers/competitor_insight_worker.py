@@ -13,6 +13,7 @@ from app.services.database import (
     fetch_facebook_ads,
     fetch_google_ads,
     get_ads_count,
+    get_saved_insight_meta,
     save_competitor_insights,
     update_insight_status,
 )
@@ -21,24 +22,16 @@ from app.services.gemini import generate_competitor_insights
 logger = logging.getLogger("competitor_worker")
 
 
-def _auto_label_theme(theme: dict) -> str:
-    """Derive a theme label from the representative ad's headline (no Gemini call)."""
-    headline = theme.get("representative_ad", {}).get("headline", "")
-    if headline:
-        return str(headline)[:60]
-    return f"Theme {theme.get('theme_id', '?')}"
-
-
 def _enrich_intelligence(intelligence: dict, competitor_name: str):
-    """Auto-label themes from data, then one Gemini call for strategic insights."""
-    for theme in intelligence.get("themes", []):
-        theme["label"] = _auto_label_theme(theme)
-
+    """One Gemini call for strategic insights."""
     try:
-        intelligence["strategic_insights"] = generate_competitor_insights(intelligence)
+        insights, usage = generate_competitor_insights(intelligence)
+        intelligence["strategic_insights"] = insights
+        intelligence["_usage"] = usage
     except Exception:
         logger.warning("Gemini strategic insights failed for %s", competitor_name)
         intelligence["strategic_insights"] = None
+        intelligence["_usage"] = None
 
 
 def process_competitor(competitor_name: str, platform: str = "linkedin"):
@@ -77,6 +70,15 @@ def _process_linkedin(competitor_name: str):
             logger.warning("Only %d ads for %s - skipping", len(rows), competitor_name)
             return {"status": "skipped", "reason": f"insufficient ads ({len(rows)})"}
 
+        n_ads = len(rows)
+        saved = get_saved_insight_meta(competitor_name, "linkedin")
+        if saved and saved[0] == n_ads and saved[1] == "completed":
+            logger.info(
+                "Insights for %s/linkedin are up-to-date (ad_count=%d, status=completed) — skipping",
+                competitor_name, n_ads,
+            )
+            return {"status": "skipped", "reason": "insights already fresh"}
+
         column_names = [desc[0] for desc in cursor.description]
 
         row_dicts = []
@@ -105,12 +107,16 @@ def _process_linkedin(competitor_name: str):
 
         _enrich_intelligence(intelligence, competitor_name)
 
+        usage = intelligence.get("_usage") or {}
         intelligence_id = save_competitor_insights(
             advertiser_name=competitor_name,
             platform="linkedin",
             ad_count=n_ads,
-            insights=intelligence,
+            insights=intelligence.get("strategic_insights", {}),
             status="completed",
+            input_tokens=usage.get("input"),
+            output_tokens=usage.get("output"),
+            total_tokens=usage.get("total"),
         )
 
         elapsed = time.time() - start_time
@@ -180,6 +186,14 @@ def _process_facebook(page_name: str):
             logger.warning("No ads found for %s on facebook", page_name)
             return {"status": "skipped", "reason": "no ads found"}
 
+        saved = get_saved_insight_meta(page_name, "facebook")
+        if saved and saved[0] == ad_count and saved[1] == "completed":
+            logger.info(
+                "Insights for %s/facebook are up-to-date (ad_count=%d, status=completed) — skipping",
+                page_name, ad_count,
+            )
+            return {"status": "skipped", "reason": "insights already fresh"}
+
         raw_ads = fetch_facebook_ads(page_name)
         formatted_ads = [_format_facebook_ad(ad) for ad in raw_ads]
 
@@ -206,13 +220,16 @@ def _process_facebook(page_name: str):
 
         _enrich_intelligence(intelligence, page_name)
 
-        # Save
+        usage = intelligence.get("_usage") or {}
         intelligence_id = save_competitor_insights(
             advertiser_name=page_name,
             platform="facebook",
             ad_count=n_ads,
-            insights=intelligence,
+            insights=intelligence.get("strategic_insights", {}),
             status="completed",
+            input_tokens=usage.get("input"),
+            output_tokens=usage.get("output"),
+            total_tokens=usage.get("total"),
         )
 
         elapsed = time.time() - start_time
@@ -272,6 +289,14 @@ def _process_google(advertiser_name: str):
             logger.warning("No ads found for %s on google", advertiser_name)
             return {"status": "skipped", "reason": "no ads found"}
 
+        saved = get_saved_insight_meta(advertiser_name, "google")
+        if saved and saved[0] == ad_count and saved[1] == "completed":
+            logger.info(
+                "Insights for %s/google are up-to-date (ad_count=%d, status=completed) — skipping",
+                advertiser_name, ad_count,
+            )
+            return {"status": "skipped", "reason": "insights already fresh"}
+
         raw_ads = fetch_google_ads(advertiser_name)
         formatted_ads = [_format_google_ad(ad) for ad in raw_ads]
 
@@ -293,12 +318,16 @@ def _process_google(advertiser_name: str):
 
         _enrich_intelligence(intelligence, advertiser_name)
 
+        usage = intelligence.get("_usage") or {}
         intelligence_id = save_competitor_insights(
             advertiser_name=advertiser_name,
             platform="google",
             ad_count=n_ads,
-            insights=intelligence,
+            insights=intelligence.get("strategic_insights", {}),
             status="completed",
+            input_tokens=usage.get("input"),
+            output_tokens=usage.get("output"),
+            total_tokens=usage.get("total"),
         )
 
         elapsed = time.time() - start_time

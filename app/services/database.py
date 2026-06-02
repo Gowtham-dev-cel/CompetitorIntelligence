@@ -253,6 +253,26 @@ def update_insight_status(advertiser_name: str, platform: str, status: str):
         conn.close()
 
 
+def get_saved_insight_meta(advertiser_name: str, platform: str) -> tuple[int, str] | None:
+    """Return (ad_count, status) from the last saved insight, or None if none exists."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT ad_count, status
+            FROM competitor_insights
+            WHERE advertiser_name = %s AND platform = %s
+            """,
+            (advertiser_name, platform),
+        )
+        row = cursor.fetchone()
+        return (row[0], row[1]) if row else None
+    finally:
+        cursor.close()
+        conn.close()
+
+
 def _safe_json(value):
     """Return a dict from a JSONB/JSON value, or None."""
     if value is None:
@@ -335,54 +355,6 @@ def _extract_cta(cta_value) -> str | None:
                 pass
         return cta_value if cta_value else None
     return str(cta_value) if cta_value else None
-
-
-def _build_platform_data(row: dict, platform: str) -> dict:
-    """Package platform-native intelligence for search results.
-
-    Deliberately excludes massive raw JSON blobs (snapshot, variations,
-    linkedin_targeting) to keep token count low when results are fed to an LLM.
-    """
-    data = {}
-    if platform == "linkedin":
-        data["paid_by"] = _trunc(row.get("paid_by") or row.get("paidBy"), 60)
-        # targeting is a JSONB — only send lightweight scalar fields, not the whole object
-        targeting = _safe_json(row.get("targeting"))
-        if isinstance(targeting, dict):
-            loc = targeting.get("location") or targeting.get("locations")
-            if loc:
-                data["targeting_location"] = str(loc)[:120]
-    elif platform == "facebook":
-        data["spend_lower"] = row.get("spend_lower")
-        data["spend_upper"] = row.get("spend_upper")
-        data["gender_audience"] = row.get("aaa_gender_audience")
-        data["age_min"] = row.get("aaa_age_min")
-        data["age_max"] = row.get("aaa_age_max")
-        # snapshot is intentionally excluded — it is a massive creative metadata blob
-    elif platform == "google":
-        data["preview_url"] = row.get("preview_url")
-        data["creative_regions"] = list(row.get("creative_regions")) if row.get("creative_regions") else []
-        # variations is intentionally excluded — it is a massive JSON blob
-    return data
-
-
-def _strip_utm(url: str | None) -> str | None:
-    """Remove UTM/query params from a URL to shorten it."""
-    if not url:
-        return None
-    if "?" in url:
-        return url.split("?")[0]
-    return url
-
-
-def _trunc(value, max_len: int) -> str | None:
-    """Truncate text to max_len characters."""
-    if not value:
-        return None
-    text = str(value)
-    return text if len(text) <= max_len else text[:max_len]
-
-
 
 
 def semantic_search_ads(
@@ -495,19 +467,19 @@ def semantic_search_ads(
                 "platform": platform,
                 "advertiser_name": row.get("advertiser_name"),
                 "ad_id": ad_id if ad_id else None,
-                "headline": _trunc(row.get("headline"), 120),
-                "body": _trunc(row.get("body"), 250),
-                "click_url": _strip_utm(row.get("click_url")),
+                "headline": row.get("headline"),
+                "body": row.get("body"),
+                "click_url": row.get("click_url"),
                 "format": row.get("format"),
                 "image_url": row.get("image_url"),
                 "video_url": row.get("video_url"),
-                "cta": _extract_cta(row.get("cta")),
-                "impressions": _format_impressions(row, platform),
-                "start_date": _format_date(row.get("start_date_formatted") or row.get("first_shown")),
-                "end_date": _format_date(row.get("end_date_formatted") or row.get("last_shown")),
+                "cta": row.get("cta"),
+                "impressions": row.get("impressions"),
+                "start_date": row.get("start_date_formatted") or row.get("first_shown"),
+                "end_date": row.get("end_date_formatted") or row.get("last_shown"),
                 "is_active": row.get("is_active") if platform == "facebook" else None,
-                "targeting_countries": _extract_targeting_countries(row, platform),
-                "platform_data": _build_platform_data(row, platform),
+                "targeting_countries": [],
+                "platform_data": {},
             }
         )
 

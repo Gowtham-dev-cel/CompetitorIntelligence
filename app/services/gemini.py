@@ -29,40 +29,62 @@ def _get_client():
     return _client
 
 
-def generate_competitor_insights(intelligence: dict) -> dict:
-    """Generate overall strategic insights for a competitor (LinkedIn clustered data)."""
+def generate_competitor_insights(intelligence: dict) -> tuple[dict, dict | None]:
+    """Generate structured competitor insights from clustered ad intelligence.
+
+    Returns (insights_dict, usage_dict).
+    """
     client = _get_client()
 
-    prompt = f"""
-Based on this competitor ad intelligence data, generate strategic insights.
+    prompt = f"""You are a competitive intelligence analyst.
+
+Based on the following competitor ad intelligence data, produce a structured insight report that maps exactly to the required JSON schema.
 
 Competitor: {intelligence.get('competitor', 'Unknown')}
 Total ads analyzed: {intelligence.get('total_ads_analyzed', 0)}
 Distinct creative themes: {intelligence.get('distinct_creative_themes', 0)}
 
+Overall format distribution:
+{json.dumps(intelligence.get('overall_format_distribution', {}), indent=2, default=str)}
+
+Overall paid-by distribution:
+{json.dumps(intelligence.get('overall_paid_by', {}), indent=2, default=str)}
+
 Themes found:
 {json.dumps(intelligence.get('themes', []), indent=2, default=str)}
 
-Generate:
-1. Key messaging patterns (2-3 bullet points)
-2. Target audience segments (2-3 segments)
-3. Recommended counter-strategies (2-3 actions)
+Noise summary:
+{json.dumps(intelligence.get('noise_summary', {}), indent=2, default=str)}
 
-Return valid JSON with keys: messaging_patterns, audience_segments, counter_strategies.
-Each value should be a list of strings.
+Guidelines:
+- ad_segmentation: Map themes into offers, personas, locations, industries, ABM targets, pain points, and company tiers. Frequency should be "High" (>50%), "Medium" (20-50%), or "Low" (<20%).
+- message_mapping: Extract CTA strategy, headline patterns, tones & emotions from the themes. Primary/secondary value props and premium-tier messaging should each be at most 1 item.
+- abm_signals: Rate intent_score 0-10 based on how aggressively the ads target named accounts. persona_density should be a one-sentence summary. Assess each landing page for friction and personalization.
 """
+
+    response_schema = CompetitorInsight.model_json_schema()
 
     response = client.models.generate_content(
         model=settings.gemini_model,
         contents=prompt,
         config=types.GenerateContentConfig(
             temperature=0.7,
-            max_output_tokens=1024,
             response_mime_type="application/json",
+            response_schema=response_schema,
         ),
     )
 
-    return json.loads(response.text)
+    insights = _parse_structured_response(response.text)
+
+    usage = None
+    if hasattr(response, "usage_metadata") and response.usage_metadata:
+        usage = {
+            "input": response.usage_metadata.prompt_token_count,
+            "output": response.usage_metadata.candidates_token_count,
+            "total": response.usage_metadata.total_token_count,
+        }
+
+    return insights, usage
 
 
 # ── Google/Facebook: structured output (Zod equivalent) ──
@@ -141,7 +163,6 @@ def generate_structured_insights(
         contents=prompt,
         config=types.GenerateContentConfig(
             temperature=0.7,
-            max_output_tokens=4096,
             response_mime_type="application/json",
             response_schema=response_schema,
         ),
