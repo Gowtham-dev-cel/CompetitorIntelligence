@@ -26,8 +26,11 @@ def search_ads(request: SearchRequest):
         request.page_size,
     )
 
-    # Generate query embedding
-    query_embedding = generate_embeddings([request.query])
+    # Generate query embedding with BGE retrieval prefix for best search quality
+    query_embedding = generate_embeddings(
+        [request.query],
+        prompt="Represent this sentence for searching relevant passages: ",
+    )
 
     # Search
     raw_results, total = semantic_search_ads(
