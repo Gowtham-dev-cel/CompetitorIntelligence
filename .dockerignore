@@ -11,6 +11,9 @@ __pycache__/
 logs/
 docker-compose.override.yml
 docker-compose.yml
+docker-compose.prod.yml
+nginx.conf
+deploy.sh
 Makefile
 tests/
 .coverage
