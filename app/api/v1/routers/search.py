@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.post("/", response_model=SearchResponse)
+@router.post("/", response_model=SearchResponse, response_model_exclude_none=True)
 def search_ads(request: SearchRequest):
     """Semantic search over a specific competitor's ads using cosine similarity on embeddings.
 

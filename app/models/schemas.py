@@ -26,13 +26,22 @@ class SearchRequest(BaseModel):
 
 class AdSearchResult(BaseModel):
     similarity_score: float = Field(..., ge=0.0, le=1.0)
+    platform: str
     advertiser_name: str | None = None
+    ad_id: str | None = None
     headline: str | None = None
     body: str | None = None
     click_url: str | None = None
     format: str | None = None
-    platform: str
-    ad_id: str | None = None
+    image_url: str | None = None
+    video_url: str | None = None
+    cta: str | None = None
+    impressions: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    is_active: bool | None = None
+    targeting_countries: list[str] = Field(default_factory=list)
+    platform_data: dict = Field(default_factory=dict)
 
 
 class SearchResponse(BaseModel):
