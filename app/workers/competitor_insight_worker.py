@@ -3,7 +3,10 @@ import time
 
 import numpy as np
 
+from app.core.logging import configure_logging
 from app.core.database import get_connection
+
+configure_logging()
 from app.core.profiling import log_job_summary, profile_stage
 from app.services.clustering import (
     parse_embedding,
