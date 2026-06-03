@@ -4,6 +4,7 @@ import time
 import numpy as np
 
 from app.core.database import get_connection
+from app.core.profiling import log_job_summary, profile_stage
 from app.services.clustering import (
     parse_embedding,
     cluster_embeddings,
@@ -51,26 +52,28 @@ def _process_linkedin(competitor_name: str):
 
     conn = get_connection()
     try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT r."adId", r."advertiserName", r."headline", r."body",
-                   r."clickUrl", r."paidBy", r."format", r."impressions",
-                   e.embedding
-            FROM linkedin_data.monthly r
-            JOIN linkedin_data.linkedin_ad_embeddings e ON r."adId" = e.adid
-            WHERE r."advertiserName" = %s
-            """,
-            (competitor_name,),
-        )
+        with profile_stage("linkedin.fetch", {"competitor": competitor_name}):
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT r."adId", r."advertiserName", r."headline", r."body",
+                       r."clickUrl", r."paidBy", r."format", r."impressions",
+                       e.embedding
+                FROM linkedin_data.monthly r
+                JOIN linkedin_data.linkedin_ad_embeddings e ON r."adId" = e.adid
+                WHERE r."advertiserName" = %s
+                """,
+                (competitor_name,),
+            )
 
-        rows = cursor.fetchall()
+            rows = cursor.fetchall()
+            n_ads = len(rows)
+            logger.info("Advertiser=%s | Platform=linkedin | AdCount=%d", competitor_name, n_ads)
 
-        if len(rows) < 3:
-            logger.warning("Only %d ads for %s - skipping", len(rows), competitor_name)
-            return {"status": "skipped", "reason": f"insufficient ads ({len(rows)})"}
+        if n_ads < 3:
+            logger.warning("Only %d ads for %s - skipping", n_ads, competitor_name)
+            return {"status": "skipped", "reason": f"insufficient ads ({n_ads})"}
 
-        n_ads = len(rows)
         saved = get_saved_insight_meta(competitor_name, "linkedin")
         if saved and saved[0] == n_ads and saved[1] == "completed":
             logger.info(
@@ -102,22 +105,25 @@ def _process_linkedin(competitor_name: str):
 
         logger.info("Ads: %d | Embedding dims: %d", n_ads, embeddings.shape[1])
 
-        labels, probabilities = cluster_embeddings(embeddings, n_ads)
-        intelligence = build_intelligence(competitor_name, row_dicts, labels, probabilities)
+        with profile_stage("linkedin.cluster", {"n_ads": n_ads, "dims": int(embeddings.shape[1])}):
+            labels, probabilities = cluster_embeddings(embeddings, n_ads)
+            intelligence = build_intelligence(competitor_name, row_dicts, labels, probabilities)
 
-        _enrich_intelligence(intelligence, competitor_name)
+        with profile_stage("linkedin.gemini", {"n_ads": n_ads}):
+            _enrich_intelligence(intelligence, competitor_name)
 
         usage = intelligence.get("_usage") or {}
-        intelligence_id = save_competitor_insights(
-            advertiser_name=competitor_name,
-            platform="linkedin",
-            ad_count=n_ads,
-            insights=intelligence.get("strategic_insights", {}),
-            status="completed",
-            input_tokens=usage.get("input"),
-            output_tokens=usage.get("output"),
-            total_tokens=usage.get("total"),
-        )
+        with profile_stage("linkedin.save", {"n_ads": n_ads}):
+            intelligence_id = save_competitor_insights(
+                advertiser_name=competitor_name,
+                platform="linkedin",
+                ad_count=n_ads,
+                insights=intelligence.get("strategic_insights", {}),
+                status="completed",
+                input_tokens=usage.get("input"),
+                output_tokens=usage.get("output"),
+                total_tokens=usage.get("total"),
+            )
 
         elapsed = time.time() - start_time
         logger.info(
@@ -125,6 +131,17 @@ def _process_linkedin(competitor_name: str):
             competitor_name, elapsed,
             intelligence["distinct_creative_themes"],
             intelligence["noise_ads"],
+        )
+
+        log_job_summary(
+            "linkedin",
+            competitor=competitor_name,
+            n_ads=n_ads,
+            themes=intelligence["distinct_creative_themes"],
+            noise=intelligence["noise_ads"],
+            total_s=round(elapsed, 2),
+            gemini_in_tokens=(usage.get("input") or 0),
+            gemini_out_tokens=(usage.get("output") or 0),
         )
 
         return {
@@ -181,7 +198,10 @@ def _process_facebook(page_name: str):
     logger.info("Processing FACEBOOK competitor: %s", page_name)
 
     try:
-        ad_count = get_ads_count(page_name, "facebook")
+        with profile_stage("facebook.count", {"competitor": page_name}):
+            ad_count = get_ads_count(page_name, "facebook")
+        logger.info("Advertiser=%s | Platform=facebook | AdCount=%d", page_name, ad_count)
+
         if ad_count == 0:
             logger.warning("No ads found for %s on facebook", page_name)
             return {"status": "skipped", "reason": "no ads found"}
@@ -194,8 +214,9 @@ def _process_facebook(page_name: str):
             )
             return {"status": "skipped", "reason": "insights already fresh"}
 
-        raw_ads = fetch_facebook_ads(page_name)
-        formatted_ads = [_format_facebook_ad(ad) for ad in raw_ads]
+        with profile_stage("facebook.fetch", {"competitor": page_name, "n_ads": ad_count}):
+            raw_ads = fetch_facebook_ads(page_name)
+            formatted_ads = [_format_facebook_ad(ad) for ad in raw_ads]
 
         if len(formatted_ads) < 3:
             logger.warning("Only %d Facebook ads for %s - skipping", len(formatted_ads), page_name)
@@ -212,25 +233,28 @@ def _process_facebook(page_name: str):
         embeddings = np.array(embeddings_list)
         logger.info("Embeddings: %d x %d", embeddings.shape[0], embeddings.shape[1])
 
-        # HDBSCAN clustering
-        labels, probabilities = cluster_embeddings(embeddings, n_ads)
+        with profile_stage("facebook.cluster", {"n_ads": n_ads, "dims": int(embeddings.shape[1])}):
+            # HDBSCAN clustering
+            labels, probabilities = cluster_embeddings(embeddings, n_ads)
 
-        # Build intelligence
-        intelligence = build_intelligence(page_name, formatted_ads, labels, probabilities)
+            # Build intelligence
+            intelligence = build_intelligence(page_name, formatted_ads, labels, probabilities)
 
-        _enrich_intelligence(intelligence, page_name)
+        with profile_stage("facebook.gemini", {"n_ads": n_ads}):
+            _enrich_intelligence(intelligence, page_name)
 
         usage = intelligence.get("_usage") or {}
-        intelligence_id = save_competitor_insights(
-            advertiser_name=page_name,
-            platform="facebook",
-            ad_count=n_ads,
-            insights=intelligence.get("strategic_insights", {}),
-            status="completed",
-            input_tokens=usage.get("input"),
-            output_tokens=usage.get("output"),
-            total_tokens=usage.get("total"),
-        )
+        with profile_stage("facebook.save", {"n_ads": n_ads}):
+            intelligence_id = save_competitor_insights(
+                advertiser_name=page_name,
+                platform="facebook",
+                ad_count=n_ads,
+                insights=intelligence.get("strategic_insights", {}),
+                status="completed",
+                input_tokens=usage.get("input"),
+                output_tokens=usage.get("output"),
+                total_tokens=usage.get("total"),
+            )
 
         elapsed = time.time() - start_time
         logger.info(
@@ -238,6 +262,17 @@ def _process_facebook(page_name: str):
             page_name, elapsed,
             intelligence["distinct_creative_themes"],
             intelligence["noise_ads"],
+        )
+
+        log_job_summary(
+            "facebook",
+            competitor=page_name,
+            n_ads=n_ads,
+            themes=intelligence["distinct_creative_themes"],
+            noise=intelligence["noise_ads"],
+            total_s=round(elapsed, 2),
+            gemini_in_tokens=(usage.get("input") or 0),
+            gemini_out_tokens=(usage.get("output") or 0),
         )
 
         return {
@@ -284,7 +319,10 @@ def _process_google(advertiser_name: str):
     logger.info("Processing GOOGLE competitor: %s", advertiser_name)
 
     try:
-        ad_count = get_ads_count(advertiser_name, "google")
+        with profile_stage("google.count", {"competitor": advertiser_name}):
+            ad_count = get_ads_count(advertiser_name, "google")
+        logger.info("Advertiser=%s | Platform=google | AdCount=%d", advertiser_name, ad_count)
+
         if ad_count == 0:
             logger.warning("No ads found for %s on google", advertiser_name)
             return {"status": "skipped", "reason": "no ads found"}
@@ -297,8 +335,9 @@ def _process_google(advertiser_name: str):
             )
             return {"status": "skipped", "reason": "insights already fresh"}
 
-        raw_ads = fetch_google_ads(advertiser_name)
-        formatted_ads = [_format_google_ad(ad) for ad in raw_ads]
+        with profile_stage("google.fetch", {"competitor": advertiser_name, "n_ads": ad_count}):
+            raw_ads = fetch_google_ads(advertiser_name)
+            formatted_ads = [_format_google_ad(ad) for ad in raw_ads]
 
         if len(formatted_ads) < 3:
             logger.warning("Only %d Google ads for %s - skipping", len(formatted_ads), advertiser_name)
@@ -312,23 +351,26 @@ def _process_google(advertiser_name: str):
         embeddings = np.array(embeddings_list)
         logger.info("Embeddings: %d x %d", embeddings.shape[0], embeddings.shape[1])
 
-        # HDBSCAN clustering
-        labels, probabilities = cluster_embeddings(embeddings, n_ads)
-        intelligence = build_intelligence(advertiser_name, formatted_ads, labels, probabilities)
+        with profile_stage("google.cluster", {"n_ads": n_ads, "dims": int(embeddings.shape[1])}):
+            # HDBSCAN clustering
+            labels, probabilities = cluster_embeddings(embeddings, n_ads)
+            intelligence = build_intelligence(advertiser_name, formatted_ads, labels, probabilities)
 
-        _enrich_intelligence(intelligence, advertiser_name)
+        with profile_stage("google.gemini", {"n_ads": n_ads}):
+            _enrich_intelligence(intelligence, advertiser_name)
 
         usage = intelligence.get("_usage") or {}
-        intelligence_id = save_competitor_insights(
-            advertiser_name=advertiser_name,
-            platform="google",
-            ad_count=n_ads,
-            insights=intelligence.get("strategic_insights", {}),
-            status="completed",
-            input_tokens=usage.get("input"),
-            output_tokens=usage.get("output"),
-            total_tokens=usage.get("total"),
-        )
+        with profile_stage("google.save", {"n_ads": n_ads}):
+            intelligence_id = save_competitor_insights(
+                advertiser_name=advertiser_name,
+                platform="google",
+                ad_count=n_ads,
+                insights=intelligence.get("strategic_insights", {}),
+                status="completed",
+                input_tokens=usage.get("input"),
+                output_tokens=usage.get("output"),
+                total_tokens=usage.get("total"),
+            )
 
         elapsed = time.time() - start_time
         logger.info(
@@ -336,6 +378,17 @@ def _process_google(advertiser_name: str):
             advertiser_name, elapsed,
             intelligence["distinct_creative_themes"],
             intelligence["noise_ads"],
+        )
+
+        log_job_summary(
+            "google",
+            competitor=advertiser_name,
+            n_ads=n_ads,
+            themes=intelligence["distinct_creative_themes"],
+            noise=intelligence["noise_ads"],
+            total_s=round(elapsed, 2),
+            gemini_in_tokens=(usage.get("input") or 0),
+            gemini_out_tokens=(usage.get("output") or 0),
         )
 
         return {
