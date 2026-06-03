@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 
 import numpy as np
 from psycopg2.extras import RealDictCursor
@@ -7,9 +8,11 @@ from sklearn.preprocessing import normalize
 
 from app.core.config import settings
 from app.core.database import get_connection
-from app.services.clustering import parse_embedding
 
 logger = logging.getLogger(__name__)
+
+# Minimum cosine similarity for an ad to be considered a "result"
+SIMILARITY_THRESHOLD = float(os.getenv("SEARCH_SIMILARITY_THRESHOLD", "0.5"))
 
 # Raw ad content tables
 PLATFORM_TABLES = {
@@ -363,110 +366,165 @@ def semantic_search_ads(
     advertiser_name: str,
     page: int = 1,
     page_size: int = 5,
-) -> tuple[list[dict], int]:
-    """Fetch ads for an advertiser and return an offset-paginated slice ranked by cosine similarity.
+) -> tuple[list[dict], int, int]:
+    """Vector search using pgvector <=> operator with cosine similarity.
 
-    Returns (results_list, total_ads_searched).
+    Returns (results_list, total_ads_searched, total_results_above_threshold).
     """
     raw_table = PLATFORM_TABLES.get(platform, PLATFORM_TABLES["linkedin"])
     embed_table = EMBEDDING_TABLES.get(platform, EMBEDDING_TABLES["linkedin"])
     id_col = PLATFORM_ID_COLUMN.get(platform, "advertiserName")
     ad_id_col = PLATFORM_AD_ID_COLUMN.get(platform, "adId")
 
-    # Platform-specific SELECT: fetch every column needed for universal + platform_data fields.
-    # Aliases are normalized to snake_case so downstream code is platform-agnostic.
-    if platform == "linkedin":
-        select_sql = f"""
-            SELECT r."{ad_id_col}" AS ad_id, r."{id_col}" AS advertiser_name,
-                   r.headline, r.body,
-                   r."clickUrl" AS click_url, r.format,
-                   r."imageUrl" AS image_url, r."videoUrl" AS video_url,
-                   r.ctas AS cta, r.impressions,
-                   r."paidBy" AS paid_by, r.targeting,
-                   e.embedding
-            FROM {raw_table} r
-            JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
-            WHERE r."{id_col}" = %s
-        """
-    elif platform == "facebook":
-        select_sql = f"""
-            SELECT r.ad_archive_id AS ad_id, r.page_name AS advertiser_name,
-                   r.primary_title AS headline, r.primary_body AS body,
-                   r.primary_link_url AS click_url, r.display_format AS format,
-                   r.primary_image_url AS image_url, r.primary_video_url AS video_url,
-                   r.primary_cta_text AS cta,
-                   r.impressions_lower, r.impressions_upper,
-                   r.start_date_formatted, r.end_date_formatted, r.is_active,
-                   r.targeted_or_reached_countries,
-                   r.spend_lower, r.spend_upper,
-                   r.aaa_gender_audience, r.aaa_age_min, r.aaa_age_max,
-                   r.snapshot,
-                   e.embedding
-            FROM {raw_table} r
-            JOIN {embed_table} e ON r.ad_archive_id = e.adid
-            WHERE r.page_name = %s
-        """
-    else:  # google
-        select_sql = f"""
-            SELECT r.creative_id AS ad_id, r.advertiser_name,
-                   r.primary_headline AS headline, r.primary_description AS body,
-                   r.primary_click_url AS click_url, r.format,
-                   r.primary_image_url AS image_url, r.primary_video_url AS video_url,
-                   r.total_impressions_lower, r.total_impressions_upper,
-                   r.first_shown, r.last_shown,
-                   r.preview_url, r.creative_regions, r.variations,
-                   e.embedding
-            FROM {raw_table} r
-            JOIN {embed_table} e ON r.creative_id = e.adid
-            WHERE r.advertiser_name = %s
-        """
+    # Normalize query embedding (L2) so <=> returns proper cosine distance
+    query_norm = normalize(query_embedding.reshape(1, -1), norm="l2")[0]
+    vector_str = "[" + ",".join(str(float(x)) for x in query_norm) + "]"
 
     conn = get_connection()
     try:
         cursor = conn.cursor(cursor_factory=RealDictCursor)
-        cursor.execute(select_sql, (advertiser_name,))
+
+        # 1) Raw total — every ad for this advertiser
+        cursor.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM {raw_table} r
+            JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
+            WHERE r."{id_col}" = %s
+            """,
+            (advertiser_name,),
+        )
+        total_ads_searched = cursor.fetchone()["count"]
+
+        if total_ads_searched == 0:
+            return [], 0, 0
+
+        # 2) Threshold-filtered count — only ads semantically similar enough
+        cursor.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM {raw_table} r
+            JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
+            WHERE r."{id_col}" = %s
+              AND 1 - (e.embedding <=> %s::vector) > %s
+            """,
+            (advertiser_name, vector_str, SIMILARITY_THRESHOLD),
+        )
+        total_results = cursor.fetchone()["count"]
+
+        if total_results == 0:
+            return [], total_ads_searched, 0
+
+        offset = (page - 1) * page_size
+
+        if platform == "linkedin":
+            cursor.execute(
+                f"""
+                SELECT
+                    r."{ad_id_col}" AS ad_id,
+                    r."{id_col}" AS advertiser_name,
+                    r.headline,
+                    r.body,
+                    r."clickUrl" AS click_url,
+                    r.format,
+                    r."imageUrl" AS image_url,
+                    r."videoUrl" AS video_url,
+                    r.ctas AS cta,
+                    r.impressions,
+                    r."paidBy" AS paid_by,
+                    r.targeting,
+                    1 - (e.embedding <=> %s::vector) AS similarity_score
+                FROM {raw_table} r
+                JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
+                WHERE r."{id_col}" = %s
+                  AND 1 - (e.embedding <=> %s::vector) > %s
+                ORDER BY e.embedding <=> %s::vector
+                LIMIT %s OFFSET %s
+                """,
+                (vector_str, advertiser_name, vector_str, SIMILARITY_THRESHOLD, vector_str, page_size, offset),
+            )
+        elif platform == "facebook":
+            cursor.execute(
+                """
+                SELECT
+                    r.ad_archive_id AS ad_id,
+                    r.page_name AS advertiser_name,
+                    r.primary_title AS headline,
+                    r.primary_body AS body,
+                    r.primary_link_url AS click_url,
+                    r.display_format AS format,
+                    r.primary_image_url AS image_url,
+                    r.primary_video_url AS video_url,
+                    r.primary_cta_text AS cta,
+                    r.impressions_lower,
+                    r.impressions_upper,
+                    r.start_date_formatted,
+                    r.end_date_formatted,
+                    r.is_active,
+                    r.targeted_or_reached_countries,
+                    r.spend_lower,
+                    r.spend_upper,
+                    r.aaa_gender_audience,
+                    r.aaa_age_min,
+                    r.aaa_age_max,
+                    r.snapshot,
+                    1 - (e.embedding <=> %s::vector) AS similarity_score
+                FROM linkedin_data.facebook_ads r
+                JOIN linkedin_data.facebook_ad_embeddings e ON r.ad_archive_id = e.adid
+                WHERE r.page_name = %s
+                  AND 1 - (e.embedding <=> %s::vector) > %s
+                ORDER BY e.embedding <=> %s::vector
+                LIMIT %s OFFSET %s
+                """,
+                (vector_str, advertiser_name, vector_str, SIMILARITY_THRESHOLD, vector_str, page_size, offset),
+            )
+        else:  # google
+            cursor.execute(
+                """
+                SELECT
+                    r.creative_id AS ad_id,
+                    r.advertiser_name,
+                    r.primary_headline AS headline,
+                    r.primary_description AS body,
+                    r.primary_click_url AS click_url,
+                    r.format,
+                    r.primary_image_url AS image_url,
+                    r.primary_video_url AS video_url,
+                    r.total_impressions_lower,
+                    r.total_impressions_upper,
+                    r.first_shown,
+                    r.last_shown,
+                    r.preview_url,
+                    r.creative_regions,
+                    r.variations,
+                    1 - (e.embedding <=> %s::vector) AS similarity_score
+                FROM linkedin_data.google_ads r
+                JOIN linkedin_data.google_ad_embeddings e ON r.creative_id = e.adid
+                WHERE r.advertiser_name = %s
+                  AND 1 - (e.embedding <=> %s::vector) > %s
+                ORDER BY e.embedding <=> %s::vector
+                LIMIT %s OFFSET %s
+                """,
+                (vector_str, advertiser_name, vector_str, SIMILARITY_THRESHOLD, vector_str, page_size, offset),
+            )
+
         rows = cursor.fetchall()
     finally:
         cursor.close()
         conn.close()
 
-    total = len(rows)
-    if total == 0:
-        return [], 0
-
-    # Parse embeddings and compute cosine similarity for ALL rows
-    embeddings = np.array([parse_embedding(r["embedding"]) for r in rows], dtype=np.float32)
-    embeddings_norm = normalize(embeddings, norm="l2")
-    query_norm = normalize(query_embedding.reshape(1, -1), norm="l2")
-    similarities = np.dot(embeddings_norm, query_norm.T).ravel()
-
-    # Build sortable tuples: (similarity_score DESC, ad_id DESC, row_index)
-    scored = []
-    for i, row in enumerate(rows):
-        scored.append(
-            (
-                float(similarities[i]),
-                str(row["ad_id"]) if row.get("ad_id") is not None else "",
-                i,
-            )
-        )
-
-    # Sort by score desc, then ad_id desc (stable tie-breaker)
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-
-    # Offset-based slice
-    offset = (page - 1) * page_size
-    window = scored[offset : offset + page_size]
-
     results = []
-    for score, ad_id, idx in window:
-        row = rows[idx]
+    for row in rows:
+        score = row.get("similarity_score")
+        if score is not None:
+            score = round(float(score), 4)
+
         results.append(
             {
-                "similarity_score": round(score, 4),
+                "similarity_score": score,
                 "platform": platform,
                 "advertiser_name": row.get("advertiser_name"),
-                "ad_id": ad_id if ad_id else None,
+                "ad_id": row.get("ad_id") if row.get("ad_id") else None,
                 "headline": row.get("headline"),
                 "body": row.get("body"),
                 "click_url": row.get("click_url"),
@@ -474,13 +532,13 @@ def semantic_search_ads(
                 "image_url": row.get("image_url"),
                 "video_url": row.get("video_url"),
                 "cta": row.get("cta"),
-                "impressions": row.get("impressions"),
+                "impressions": _format_impressions(row, platform),
                 "start_date": row.get("start_date_formatted") or row.get("first_shown"),
                 "end_date": row.get("end_date_formatted") or row.get("last_shown"),
                 "is_active": row.get("is_active") if platform == "facebook" else None,
-                "targeting_countries": [],
+                "targeting_countries": _extract_targeting_countries(row, platform),
                 "platform_data": {},
             }
         )
 
-    return results, total
+    return results, total_ads_searched, total_results

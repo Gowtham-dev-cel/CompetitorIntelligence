@@ -36,7 +36,7 @@ def search_ads(request: SearchRequest):
 
     # Search
     with profile_stage("search.db_score", {"platform": request.platform, "page": request.page}):
-        raw_results, total = semantic_search_ads(
+        raw_results, total_ads_searched, total_results = semantic_search_ads(
             query_embedding=query_embedding,
             platform=request.platform,
             advertiser_name=request.advertiser_name,
@@ -47,7 +47,7 @@ def search_ads(request: SearchRequest):
     with profile_stage("search.build", {"n_results": len(raw_results)}):
         results = [AdSearchResult(**r) for r in raw_results]
 
-    has_next = (request.page * request.page_size) < total
+    has_next = (request.page * request.page_size) < total_results
     has_prev = request.page > 1
 
     return SearchResponse(
@@ -56,8 +56,8 @@ def search_ads(request: SearchRequest):
         advertiser_name=request.advertiser_name,
         page=request.page,
         page_size=request.page_size,
-        total_results=total,
-        total_ads_searched=total,
+        total_results=total_results,
+        total_ads_searched=total_ads_searched,
         has_next=has_next,
         has_prev=has_prev,
         results=results,
