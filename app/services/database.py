@@ -538,13 +538,19 @@ def discover_competitors_by_query(
 ) -> list[dict]:
     """Find competitors whose ads are semantically similar to the query.
 
-    Uses pgvector's HNSW index for fast approximate cosine search across
-    all advertisers (no per-advertiser filter).
+    Uses pgvector's HNSW index for fast approximate nearest-neighbour
+    search. The top candidate set is fetched with ORDER BY ... LIMIT
+    so the HNSW index is used, then filtered by the similarity threshold.
+
+    Queries the embedding table directly (advertisername is already stored
+    there) — no JOIN to the raw ad table is needed.
     """
-    raw_table = PLATFORM_TABLES.get(platform, PLATFORM_TABLES["linkedin"])
     embed_table = EMBEDDING_TABLES.get(platform, EMBEDDING_TABLES["linkedin"])
-    id_col = PLATFORM_ID_COLUMN.get(platform, "advertiserName")
-    ad_id_col = PLATFORM_AD_ID_COLUMN.get(platform, "adId")
+
+    # Multiplier: scan N× the requested competitor count to get diversity
+    # after grouping. Prevents one heavy advertiser from dominating.
+    CANDIDATE_MULTIPLIER = 50
+    candidate_limit = max(limit * CANDIDATE_MULTIPLIER, 500)
 
     vector_str = "[" + ",".join(str(float(x)) for x in query_embedding[0]) + "]"
 
@@ -554,13 +560,18 @@ def discover_competitors_by_query(
 
         cursor.execute(
             f"""
-            WITH matched_ads AS (
+            WITH nearest_candidates AS (
                 SELECT
-                    r."{id_col}" AS advertiser_name,
+                    e.advertisername AS advertiser_name,
                     1 - (e.embedding <=> %s::vector) AS similarity_score
-                FROM {raw_table} r
-                JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
-                WHERE 1 - (e.embedding <=> %s::vector) > %s
+                FROM {embed_table} e
+                ORDER BY e.embedding <=> %s::vector
+                LIMIT %s
+            ),
+            matched_ads AS (
+                SELECT *
+                FROM nearest_candidates
+                WHERE similarity_score > %s
             )
             SELECT
                 advertiser_name AS name,
@@ -571,7 +582,7 @@ def discover_competitors_by_query(
             ORDER BY best_similarity_score DESC
             LIMIT %s
             """,
-            (vector_str, vector_str, SIMILARITY_THRESHOLD, limit),
+            (vector_str, vector_str, candidate_limit, SIMILARITY_THRESHOLD, limit),
         )
         rows = cursor.fetchall()
     finally:
