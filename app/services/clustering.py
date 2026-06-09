@@ -6,15 +6,14 @@ import pandas as pd
 import hdbscan
 import gc
 import psutil
-from sklearn.preprocessing import normalize
 from sklearn.decomposition import PCA
-from sentence_transformers import SentenceTransformer
+
+from app.services.embeddings import parse_embedding
 
 logger = logging.getLogger(__name__)
 
 PCA_COMPONENTS = 50
 RANDOM_SEED = 42
-EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 
 # Memory budget: fraction of available RAM to use (0.0 - 1.0)
 MEMORY_FRACTION = float(os.getenv("CLUSTERING_MEMORY_FRACTION", "0.5"))
@@ -22,44 +21,6 @@ MEMORY_FRACTION = float(os.getenv("CLUSTERING_MEMORY_FRACTION", "0.5"))
 MAX_ADS_HARD_CAP = int(os.getenv("CLUSTERING_MAX_ADS_CAP", "20000"))
 # Rough multiplier: HDBSCAN + PCA memory overhead vs raw embedding size
 MEMORY_OVERHEAD_FACTOR = 10
-
-_embedder = None
-
-
-def _get_embedder():
-    global _embedder
-    if _embedder is None:
-        logger.info("Loading embedding model: %s", EMBEDDING_MODEL)
-        _embedder = SentenceTransformer(EMBEDDING_MODEL)
-    return _embedder
-
-
-def generate_embeddings(texts: list[str], prompt: str | None = None) -> np.ndarray:
-    """Generate embeddings from text using sentence-transformers.
-
-    Args:
-        texts: List of strings to embed.
-        prompt: Optional instruction prefix for the model.
-                For BGE models, use:
-                "Represent this sentence for searching relevant passages: "
-                for query inputs to improve retrieval quality.
-    """
-    model = _get_embedder()
-    embeddings = model.encode(
-        texts,
-        batch_size=64,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-        prompt=prompt,
-    )
-    return embeddings.astype(np.float32)
-
-
-def parse_embedding(vector):
-    if isinstance(vector, str):
-        vector = vector.strip("[]")
-        vector = [float(x) for x in vector.split(",")]
-    return np.array(vector, dtype=np.float32)
 
 
 def _min_cluster_size(n_ads):
@@ -186,16 +147,15 @@ def cluster_embeddings(embeddings, n_ads):
 
     Direct clustering if memory allows, otherwise sample down dynamically.
     """
-    embeddings_normalized = normalize(embeddings, norm="l2")
-    n_dims = embeddings_normalized.shape[1]
+    n_dims = embeddings.shape[1]
     max_direct = _compute_max_direct_ads(n_dims)
 
     if n_ads <= max_direct:
         logger.info("Direct clustering: %d ads <= %d max_direct", n_ads, max_direct)
-        return _cluster_direct(embeddings_normalized, n_ads)
+        return _cluster_direct(embeddings, n_ads)
     else:
         logger.info("Sampling required: %d ads > %d max_direct", n_ads, max_direct)
-        return _cluster_via_sampling(embeddings_normalized, n_ads, max_direct)
+        return _cluster_via_sampling(embeddings, n_ads, max_direct)
 
 
 def build_metadata(rows, labels, probabilities):

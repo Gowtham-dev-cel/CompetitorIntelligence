@@ -4,8 +4,6 @@ import os
 
 import numpy as np
 from psycopg2.extras import RealDictCursor
-from sklearn.preprocessing import normalize
-
 from app.core.config import settings
 from app.core.database import get_connection
 
@@ -376,41 +374,32 @@ def semantic_search_ads(
     id_col = PLATFORM_ID_COLUMN.get(platform, "advertiserName")
     ad_id_col = PLATFORM_AD_ID_COLUMN.get(platform, "adId")
 
-    # Normalize query embedding (L2) so <=> returns proper cosine distance
-    query_norm = normalize(query_embedding.reshape(1, -1), norm="l2")[0]
-    vector_str = "[" + ",".join(str(float(x)) for x in query_norm) + "]"
+    vector_str = "[" + ",".join(str(float(x)) for x in query_embedding[0]) + "]"
 
     conn = get_connection()
     try:
         cursor = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 1) Raw total — every ad for this advertiser
+        # Combined counts: total ads + threshold-filtered results in one scan
         cursor.execute(
             f"""
-            SELECT COUNT(*)
+            SELECT
+                COUNT(*) AS total_ads_searched,
+                COUNT(*) FILTER (
+                    WHERE 1 - (e.embedding <=> %s::vector) > %s
+                ) AS total_results
             FROM {raw_table} r
             JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
             WHERE r."{id_col}" = %s
             """,
-            (advertiser_name,),
+            (vector_str, SIMILARITY_THRESHOLD, advertiser_name),
         )
-        total_ads_searched = cursor.fetchone()["count"]
+        counts = cursor.fetchone()
+        total_ads_searched = counts["total_ads_searched"]
+        total_results = counts["total_results"]
 
         if total_ads_searched == 0:
             return [], 0, 0
-
-        # 2) Threshold-filtered count — only ads semantically similar enough
-        cursor.execute(
-            f"""
-            SELECT COUNT(*)
-            FROM {raw_table} r
-            JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
-            WHERE r."{id_col}" = %s
-              AND 1 - (e.embedding <=> %s::vector) > %s
-            """,
-            (advertiser_name, vector_str, SIMILARITY_THRESHOLD),
-        )
-        total_results = cursor.fetchone()["count"]
 
         if total_results == 0:
             return [], total_ads_searched, 0
@@ -519,26 +508,81 @@ def semantic_search_ads(
         if score is not None:
             score = round(float(score), 4)
 
-        results.append(
-            {
-                "similarity_score": score,
-                "platform": platform,
-                "advertiser_name": row.get("advertiser_name"),
-                "ad_id": row.get("ad_id") if row.get("ad_id") else None,
-                "headline": row.get("headline"),
-                "body": row.get("body"),
-                "click_url": row.get("click_url"),
-                "format": row.get("format"),
-                "image_url": row.get("image_url"),
-                "video_url": row.get("video_url"),
-                "cta": row.get("cta"),
-                "impressions": _format_impressions(row, platform),
-                "start_date": row.get("start_date_formatted") or row.get("first_shown"),
-                "end_date": row.get("end_date_formatted") or row.get("last_shown"),
-                "is_active": row.get("is_active") if platform == "facebook" else None,
-                "targeting_countries": _extract_targeting_countries(row, platform),
-                "platform_data": {},
-            }
-        )
+        results.append({
+            "similarity_score": score,
+            "platform": platform,
+            "advertiser_name": row.get("advertiser_name"),
+            "ad_id": row.get("ad_id") or None,
+            "headline": row.get("headline"),
+            "body": row.get("body"),
+            "click_url": row.get("click_url"),
+            "format": row.get("format"),
+            "image_url": row.get("image_url"),
+            "video_url": row.get("video_url"),
+            "cta": row.get("cta"),
+            "impressions": _format_impressions(row, platform),
+            "start_date": row.get("start_date_formatted") or row.get("first_shown"),
+            "end_date": row.get("end_date_formatted") or row.get("last_shown"),
+            "is_active": row.get("is_active") if platform == "facebook" else None,
+            "targeting_countries": _extract_targeting_countries(row, platform),
+            "platform_data": {},
+        })
 
     return results, total_ads_searched, total_results
+
+
+def discover_competitors_by_query(
+    query_embedding: np.ndarray,
+    platform: str,
+    limit: int = 20,
+) -> list[dict]:
+    """Find competitors whose ads are semantically similar to the query.
+
+    Uses pgvector's HNSW index for fast approximate cosine search across
+    all advertisers (no per-advertiser filter).
+    """
+    raw_table = PLATFORM_TABLES.get(platform, PLATFORM_TABLES["linkedin"])
+    embed_table = EMBEDDING_TABLES.get(platform, EMBEDDING_TABLES["linkedin"])
+    id_col = PLATFORM_ID_COLUMN.get(platform, "advertiserName")
+    ad_id_col = PLATFORM_AD_ID_COLUMN.get(platform, "adId")
+
+    vector_str = "[" + ",".join(str(float(x)) for x in query_embedding[0]) + "]"
+
+    conn = get_connection()
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+
+        cursor.execute(
+            f"""
+            WITH matched_ads AS (
+                SELECT
+                    r."{id_col}" AS advertiser_name,
+                    1 - (e.embedding <=> %s::vector) AS similarity_score
+                FROM {raw_table} r
+                JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
+                WHERE 1 - (e.embedding <=> %s::vector) > %s
+            )
+            SELECT
+                advertiser_name AS name,
+                MAX(similarity_score) AS best_similarity_score,
+                COUNT(*) AS matched_ads_count
+            FROM matched_ads
+            GROUP BY advertiser_name
+            ORDER BY best_similarity_score DESC
+            LIMIT %s
+            """,
+            (vector_str, vector_str, SIMILARITY_THRESHOLD, limit),
+        )
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+        conn.close()
+
+    return [
+        {
+            "name": row["name"],
+            "best_similarity_score": round(float(row["best_similarity_score"]), 4),
+            "matched_ads_count": int(row["matched_ads_count"]),
+        }
+        for row in rows
+    ]

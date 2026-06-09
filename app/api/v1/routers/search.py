@@ -4,7 +4,7 @@ from fastapi import APIRouter
 
 from app.core.profiling import profile_stage
 from app.models.schemas import AdSearchResult, SearchRequest, SearchResponse
-from app.services.clustering import generate_embeddings
+from app.services.embeddings import generate_embeddings
 from app.services.database import semantic_search_ads
 
 logger = logging.getLogger(__name__)
@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.post("/", response_model=SearchResponse)
+@router.post("/", response_model=SearchResponse, response_model_exclude_none=True)
 def search_ads(request: SearchRequest):
     """Semantic search over a specific competitor's ads using cosine similarity on embeddings.
 

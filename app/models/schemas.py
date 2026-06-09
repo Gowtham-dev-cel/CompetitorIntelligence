@@ -57,6 +57,27 @@ class SearchResponse(BaseModel):
     results: list[AdSearchResult]
 
 
+# ── Competitor Discovery schemas ──
+
+class CompetitorDiscoveryRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=1000)
+    platform: Literal["linkedin", "google", "facebook"] = "linkedin"
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class CompetitorDiscoveryResult(BaseModel):
+    name: str
+    best_similarity_score: float = Field(..., ge=0.0, le=1.0)
+    matched_ads_count: int = Field(..., ge=0)
+
+
+class CompetitorDiscoveryResponse(BaseModel):
+    query: str
+    platform: str
+    total_competitors_matched: int
+    competitors: list[CompetitorDiscoveryResult]
+
+
 # ── Gemini structured output schemas (Zod equivalent) ──
 
 class FrequencyValue(BaseModel):
