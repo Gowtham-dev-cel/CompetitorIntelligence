@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from rq import Retry
+from rq.exceptions import JobNotFoundError
 
 from app.core.dependencies import get_queue
 from app.models.schemas import JobRequest, JobResponse
@@ -27,7 +28,7 @@ def get_job_status(job_id: str):
 
     try:
         job = Job.fetch(job_id, connection=get_redis())
-    except Exception:
+    except JobNotFoundError:
         raise HTTPException(status_code=404, detail="Job not found")
 
     return JobResponse(
