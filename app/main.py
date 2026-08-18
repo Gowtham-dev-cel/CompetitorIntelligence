@@ -29,3 +29,9 @@ app.include_router(competitors.router, prefix="/api/v1/competitors", tags=["comp
 @app.get("/health")
 def health_check():
     return {"status": "ok", "environment": settings.app_env}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    """Lightweight readiness probe for load balancers."""
+    return {"status": "ready"}
