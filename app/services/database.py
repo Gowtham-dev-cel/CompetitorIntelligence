@@ -274,6 +274,47 @@ def get_saved_insight_meta(advertiser_name: str, platform: str) -> tuple[int, st
         conn.close()
 
 
+def get_competitor_insight_meta(advertiser_name: str, platform: str) -> dict | None:
+    """Return full metadata for a saved insight, or None if none exists."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT
+                advertiser_name,
+                platform,
+                ad_count,
+                status,
+                ai_model,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                created_at
+            FROM competitor_insights
+            WHERE advertiser_name = %s AND platform = %s
+            """,
+            (advertiser_name, platform),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return {
+            "advertiser_name": row[0],
+            "platform": row[1],
+            "ad_count": row[2],
+            "status": row[3],
+            "ai_model": row[4],
+            "input_tokens": row[5],
+            "output_tokens": row[6],
+            "total_tokens": row[7],
+            "created_at": row[8].isoformat() if row[8] else None,
+        }
+    finally:
+        cursor.close()
+        conn.close()
+
+
 def _safe_json(value):
     """Return a dict from a JSONB/JSON value, or None."""
     if value is None:

@@ -78,6 +78,18 @@ class CompetitorDiscoveryResponse(BaseModel):
     competitors: list[CompetitorDiscoveryResult]
 
 
+class CompetitorInsightMeta(BaseModel):
+    advertiser_name: str
+    platform: str
+    ad_count: int = Field(..., ge=0)
+    status: str
+    ai_model: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    created_at: str | None = None
+
+
 # ── Gemini structured output schemas (Zod equivalent) ──
 
 class FrequencyValue(BaseModel):

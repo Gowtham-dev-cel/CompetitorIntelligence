@@ -1,15 +1,16 @@
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from app.core.profiling import profile_stage
 from app.models.schemas import (
     CompetitorDiscoveryRequest,
     CompetitorDiscoveryResponse,
     CompetitorDiscoveryResult,
+    CompetitorInsightMeta,
 )
 from app.services.embeddings import generate_embeddings
-from app.services.database import discover_competitors_by_query
+from app.services.database import discover_competitors_by_query, get_competitor_insight_meta
 
 logger = logging.getLogger(__name__)
 
@@ -51,3 +52,15 @@ def discover_competitors(request: CompetitorDiscoveryRequest):
         total_competitors_matched=len(competitors),
         competitors=competitors,
     )
+
+
+@router.get("/{advertiser_name}", response_model=CompetitorInsightMeta)
+def get_competitor_insight(advertiser_name: str, platform: str = "linkedin"):
+    """Return stored insight metadata for a specific advertiser, if any."""
+    logger.info("Insight lookup: advertiser=%s platform=%s", advertiser_name, platform)
+
+    meta = get_competitor_insight_meta(advertiser_name, platform)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Competitor insight not found")
+
+    return CompetitorInsightMeta(**meta)
