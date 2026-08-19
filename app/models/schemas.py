@@ -1,6 +1,22 @@
+from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+
+class ExportFormat(str, Enum):
+    pdf = "pdf"
+    pptx = "pptx"
+    json = "json"
+    csv = "csv"
+
+
+class ExportStatusResponse(BaseModel):
+    format: ExportFormat
+    advertiser_name: str
+    platform: str
+    status: str
+    download_url: str | None = None
 
 
 class JobRequest(BaseModel):
