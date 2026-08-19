@@ -29,6 +29,12 @@ def compare_competitors(request: CompetitorComparisonRequest):
     names = request.advertiser_names
     platform = request.platform
 
+    if len(names) != len(set(names)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Duplicate advertiser names are not allowed.",
+        )
+
     # Deduplicate while preserving order
     seen = set()
     unique_names = []
@@ -86,7 +92,7 @@ def compare_competitors(request: CompetitorComparisonRequest):
         logger.exception("Failed to build comparison for platform=%s", platform)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to build comparison: {exc}",
+            detail="Failed to build comparison. Please try again later.",
         ) from exc
 
     return CompetitorComparisonResponse(**comparison)
@@ -149,7 +155,7 @@ def compare_against_others(
         logger.exception("Failed to build comparison for platform=%s", platform)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to build comparison: {exc}",
+            detail="Failed to build comparison. Please try again later.",
         ) from exc
 
     return CompetitorComparisonResponse(**comparison)
