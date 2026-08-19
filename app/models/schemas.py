@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, constr
 
 
 class JobRequest(BaseModel):
@@ -111,9 +111,14 @@ class CompetitorInsight(BaseModel):
 
 # ── Competitor Comparison schemas ──
 
+AdvertiserName = constr(min_length=1, max_length=255)
+
+
 class CompetitorComparisonRequest(BaseModel):
     platform: Literal["linkedin", "google", "facebook"] = "linkedin"
-    advertiser_names: list[str] = Field(..., min_length=2, max_length=5)
+    advertiser_names: list[Annotated[str, AdvertiserName]] = Field(
+        ..., min_length=2, max_length=5
+    )
 
 
 class CompetitorSummary(BaseModel):
