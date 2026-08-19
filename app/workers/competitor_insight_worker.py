@@ -4,6 +4,7 @@ import time
 import numpy as np
 
 from app.core.logging import configure_logging
+from app.core.database import get_connection
 
 configure_logging()
 from app.core.profiling import log_job_summary, profile_stage
@@ -13,15 +14,12 @@ from app.services.clustering import (
     build_intelligence,
 )
 from app.services.database import (
+    fetch_facebook_ads,
+    fetch_google_ads,
+    get_ads_count,
     get_saved_insight_meta,
     save_competitor_insights,
     update_insight_status,
-)
-from app.services.embeddings_store import (
-    fetch_facebook_ads,
-    fetch_google_ads,
-    fetch_linkedin_ads,
-    get_ads_count,
 )
 from app.services.gemini import generate_competitor_insights
 
@@ -55,9 +53,23 @@ def _process_linkedin(competitor_name: str):
     start_time = time.time()
     logger.info("Processing LINKEDIN competitor: %s", competitor_name)
 
+    conn = get_connection()
     try:
         with profile_stage("linkedin.fetch", {"competitor": competitor_name}):
-            rows = fetch_linkedin_ads(competitor_name)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT r."adId", r."advertiserName", r."headline", r."body",
+                       r."clickUrl", r."paidBy", r."format", r."impressions",
+                       e.embedding
+                FROM linkedin_data.monthly r
+                JOIN linkedin_data.linkedin_ad_embeddings e ON r."adId" = e.adid
+                WHERE r."advertiserName" = %s
+                """,
+                (competitor_name,),
+            )
+
+            rows = cursor.fetchall()
             n_ads = len(rows)
             logger.info("Advertiser=%s | Platform=linkedin | AdCount=%d", competitor_name, n_ads)
 
@@ -73,10 +85,13 @@ def _process_linkedin(competitor_name: str):
             )
             return {"status": "skipped", "reason": "insights already fresh"}
 
+        column_names = [desc[0] for desc in cursor.description]
+
         row_dicts = []
         embeddings_list = []
 
-        for row_dict in rows:
+        for row in rows:
+            row_dict = dict(zip(column_names, row))
             row_dicts.append({
                 "adId": row_dict.get("adId"),
                 "headline": row_dict.get("headline"),
@@ -149,6 +164,8 @@ def _process_linkedin(competitor_name: str):
         except Exception:
             pass
         return {"status": "failed", "competitor": competitor_name, "platform": "linkedin"}
+    finally:
+        conn.close()
 
 
 # ── Facebook: HDBSCAN clustering + Gemini enrichment ──

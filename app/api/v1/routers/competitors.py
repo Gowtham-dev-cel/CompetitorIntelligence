@@ -9,7 +9,7 @@ from app.models.schemas import (
     CompetitorDiscoveryResult,
 )
 from app.services.embeddings import generate_embeddings
-from app.services.embeddings_store import discover_competitors_by_query
+from app.services.database import discover_competitors_by_query
 
 logger = logging.getLogger(__name__)
 

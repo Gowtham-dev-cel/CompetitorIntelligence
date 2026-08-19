@@ -5,7 +5,7 @@ from fastapi import APIRouter
 from app.core.profiling import profile_stage
 from app.models.schemas import AdSearchResult, SearchRequest, SearchResponse
 from app.services.embeddings import generate_embeddings
-from app.services.embeddings_store import semantic_search_ads
+from app.services.database import semantic_search_ads
 
 logger = logging.getLogger(__name__)
 
