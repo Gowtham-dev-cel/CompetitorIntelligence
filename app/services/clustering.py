@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 PCA_COMPONENTS = 50
 RANDOM_SEED = 42
-EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
 # Memory budget: fraction of available RAM to use (0.0 - 1.0)
 MEMORY_FRACTION = float(os.getenv("CLUSTERING_MEMORY_FRACTION", "0.5"))
@@ -34,24 +34,10 @@ def _get_embedder():
     return _embedder
 
 
-def generate_embeddings(texts: list[str], prompt: str | None = None) -> np.ndarray:
-    """Generate embeddings from text using sentence-transformers.
-
-    Args:
-        texts: List of strings to embed.
-        prompt: Optional instruction prefix for the model.
-                For BGE models, use:
-                "Represent this sentence for searching relevant passages: "
-                for query inputs to improve retrieval quality.
-    """
+def generate_embeddings(texts: list[str]) -> np.ndarray:
+    """Generate embeddings from ad text using sentence-transformers."""
     model = _get_embedder()
-    embeddings = model.encode(
-        texts,
-        batch_size=64,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-        prompt=prompt,
-    )
+    embeddings = model.encode(texts, batch_size=64, show_progress_bar=False, convert_to_numpy=True)
     return embeddings.astype(np.float32)
 
 

@@ -27,12 +27,9 @@ def search_ads(request: SearchRequest):
         request.page_size,
     )
 
-    # Generate query embedding with BGE retrieval prefix for best search quality
+    # Generate query embedding
     with profile_stage("search.embed", {"platform": request.platform}):
-        query_embedding = generate_embeddings(
-            [request.query],
-            prompt="Represent this sentence for searching relevant passages: ",
-        )
+        query_embedding = generate_embeddings([request.query])
 
     # Search
     with profile_stage("search.db_score", {"platform": request.platform, "page": request.page}):
