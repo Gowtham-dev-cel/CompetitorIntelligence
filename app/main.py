@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1.routers import jobs, search
+from app.api.v1.routers import export, jobs, search
 from app.core.config import settings
 from app.core.logging import configure_logging
 
@@ -23,6 +23,7 @@ app.add_middleware(
 
 app.include_router(jobs.router, prefix="/api/v1/jobs", tags=["jobs"])
 app.include_router(search.router, prefix="/api/v1/search", tags=["search"])
+app.include_router(export.router, prefix="/api/v1/export", tags=["export"])
 
 
 @app.get("/health")
