@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, status
 from app.models.schemas import (
     CompetitorComparisonRequest,
     CompetitorComparisonResponse,
+    CompetitorInsight,
 )
 from app.services.comparison import build_comparison
 from app.services.database import get_latest_insight
@@ -55,15 +56,25 @@ def compare_competitors(request: CompetitorComparisonRequest):
     rows = []
     missing = []
     invalid = []
+    malformed = {}
 
     for name in unique_names:
         row = get_latest_insight(name, platform)
         if not row:
             missing.append(name)
             continue
-        if not row.get("insights"):
+
+        insights_data = row.get("insights")
+        if not insights_data:
             invalid.append(name)
             continue
+
+        try:
+            CompetitorInsight.model_validate(insights_data)
+        except Exception as exc:
+            malformed[name] = str(exc)
+            continue
+
         rows.append(row)
 
     if missing:
@@ -81,6 +92,15 @@ def compare_competitors(request: CompetitorComparisonRequest):
             detail={
                 "message": f"{len(invalid)} competitor(s) have an empty insight record.",
                 "invalid_competitors": invalid,
+            },
+        )
+
+    if malformed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "message": f"{len(malformed)} competitor(s) have an invalid insight schema.",
+                "malformed_competitors": malformed,
             },
         )
 
