@@ -2,6 +2,7 @@ import logging
 
 from fastapi import APIRouter
 
+from app.core.profiling import profile_stage
 from app.models.schemas import AdSearchResult, SearchRequest, SearchResponse
 from app.services.clustering import generate_embeddings
 from app.services.database import semantic_search_ads
@@ -27,18 +28,21 @@ def search_ads(request: SearchRequest):
     )
 
     # Generate query embedding
-    query_embedding = generate_embeddings([request.query])
+    with profile_stage("search.embed", {"platform": request.platform}):
+        query_embedding = generate_embeddings([request.query])
 
     # Search
-    raw_results, total = semantic_search_ads(
-        query_embedding=query_embedding,
-        platform=request.platform,
-        advertiser_name=request.advertiser_name,
-        page=request.page,
-        page_size=request.page_size,
-    )
+    with profile_stage("search.db_score", {"platform": request.platform, "page": request.page}):
+        raw_results, total = semantic_search_ads(
+            query_embedding=query_embedding,
+            platform=request.platform,
+            advertiser_name=request.advertiser_name,
+            page=request.page,
+            page_size=request.page_size,
+        )
 
-    results = [AdSearchResult(**r) for r in raw_results]
+    with profile_stage("search.build", {"n_results": len(raw_results)}):
+        results = [AdSearchResult(**r) for r in raw_results]
 
     has_next = (request.page * request.page_size) < total
     has_prev = request.page > 1

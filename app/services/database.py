@@ -253,6 +253,110 @@ def update_insight_status(advertiser_name: str, platform: str, status: str):
         conn.close()
 
 
+def get_saved_insight_meta(advertiser_name: str, platform: str) -> tuple[int, str] | None:
+    """Return (ad_count, status) from the last saved insight, or None if none exists."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT ad_count, status
+            FROM competitor_insights
+            WHERE advertiser_name = %s AND platform = %s
+            """,
+            (advertiser_name, platform),
+        )
+        row = cursor.fetchone()
+        return (row[0], row[1]) if row else None
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def _safe_json(value):
+    """Return a dict from a JSONB/JSON value, or None."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    return None
+
+
+def _format_date(value) -> str | None:
+    """Normalize timestamps/dates to ISO date string."""
+    if not value:
+        return None
+    if isinstance(value, str):
+        return value
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d")
+    return str(value)
+
+
+def _format_impressions(row: dict, platform: str) -> str | None:
+    """Unify impression counts to a 'lower-upper' string."""
+    if platform == "linkedin":
+        return row.get("impressions")
+    lower_key = {"facebook": "impressions_lower", "google": "total_impressions_lower"}.get(platform)
+    upper_key = {"facebook": "impressions_upper", "google": "total_impressions_upper"}.get(platform)
+    lower = row.get(lower_key)
+    upper = row.get(upper_key)
+    if lower is not None and upper is not None:
+        return f"{lower:,}-{upper:,}"
+    return None
+
+
+def _extract_targeting_countries(row: dict, platform: str) -> list[str]:
+    """Extract country/region lists from platform-specific columns."""
+    if platform == "linkedin":
+        targeting = _safe_json(row.get("targeting"))
+        if isinstance(targeting, dict):
+            # "locations" or "countries" might be a list
+            locations = targeting.get("locations") or targeting.get("countries")
+            if isinstance(locations, list):
+                return locations
+            # Fallback: LinkedIn sometimes stores location as a comma-separated string
+            location_str = targeting.get("location")
+            if isinstance(location_str, str):
+                # Split by comma, but some entries have "and" or long descriptions
+                parts = [p.strip() for p in location_str.split(",")]
+                return parts
+        return []
+    elif platform == "facebook":
+        countries = row.get("targeted_or_reached_countries")
+        if isinstance(countries, (list, tuple)):
+            return list(countries)
+        return []
+    elif platform == "google":
+        regions = row.get("creative_regions")
+        if isinstance(regions, (list, tuple)):
+            return list(regions)
+        return []
+    return []
+
+
+def _extract_cta(cta_value) -> str | None:
+    """Parse a JSON-array CTA string like '\"[\\"Learn more\\"]\"' into plain text."""
+    if cta_value is None:
+        return None
+    if isinstance(cta_value, str):
+        cta_value = cta_value.strip()
+        if cta_value.startswith("[") and cta_value.endswith("]"):
+            try:
+                parsed = json.loads(cta_value)
+                if isinstance(parsed, list) and parsed:
+                    return str(parsed[0])
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return cta_value if cta_value else None
+    return str(cta_value) if cta_value else None
+
+
 def semantic_search_ads(
     query_embedding: np.ndarray,
     platform: str,
@@ -269,12 +373,16 @@ def semantic_search_ads(
     id_col = PLATFORM_ID_COLUMN.get(platform, "advertiserName")
     ad_id_col = PLATFORM_AD_ID_COLUMN.get(platform, "adId")
 
-    # Platform-specific SELECT aliases so we always get normalized columns back
+    # Platform-specific SELECT: fetch every column needed for universal + platform_data fields.
+    # Aliases are normalized to snake_case so downstream code is platform-agnostic.
     if platform == "linkedin":
         select_sql = f"""
             SELECT r."{ad_id_col}" AS ad_id, r."{id_col}" AS advertiser_name,
-                   r."headline", r."body",
-                   r."clickUrl" AS click_url, r."format",
+                   r.headline, r.body,
+                   r."clickUrl" AS click_url, r.format,
+                   r."imageUrl" AS image_url, r."videoUrl" AS video_url,
+                   r.ctas AS cta, r.impressions,
+                   r."paidBy" AS paid_by, r.targeting,
                    e.embedding
             FROM {raw_table} r
             JOIN {embed_table} e ON r."{ad_id_col}" = e.adid
@@ -285,6 +393,14 @@ def semantic_search_ads(
             SELECT r.ad_archive_id AS ad_id, r.page_name AS advertiser_name,
                    r.primary_title AS headline, r.primary_body AS body,
                    r.primary_link_url AS click_url, r.display_format AS format,
+                   r.primary_image_url AS image_url, r.primary_video_url AS video_url,
+                   r.primary_cta_text AS cta,
+                   r.impressions_lower, r.impressions_upper,
+                   r.start_date_formatted, r.end_date_formatted, r.is_active,
+                   r.targeted_or_reached_countries,
+                   r.spend_lower, r.spend_upper,
+                   r.aaa_gender_audience, r.aaa_age_min, r.aaa_age_max,
+                   r.snapshot,
                    e.embedding
             FROM {raw_table} r
             JOIN {embed_table} e ON r.ad_archive_id = e.adid
@@ -295,6 +411,10 @@ def semantic_search_ads(
             SELECT r.creative_id AS ad_id, r.advertiser_name,
                    r.primary_headline AS headline, r.primary_description AS body,
                    r.primary_click_url AS click_url, r.format,
+                   r.primary_image_url AS image_url, r.primary_video_url AS video_url,
+                   r.total_impressions_lower, r.total_impressions_upper,
+                   r.first_shown, r.last_shown,
+                   r.preview_url, r.creative_regions, r.variations,
                    e.embedding
             FROM {raw_table} r
             JOIN {embed_table} e ON r.creative_id = e.adid
@@ -344,13 +464,22 @@ def semantic_search_ads(
         results.append(
             {
                 "similarity_score": round(score, 4),
+                "platform": platform,
                 "advertiser_name": row.get("advertiser_name"),
+                "ad_id": ad_id if ad_id else None,
                 "headline": row.get("headline"),
                 "body": row.get("body"),
                 "click_url": row.get("click_url"),
                 "format": row.get("format"),
-                "platform": platform,
-                "ad_id": ad_id if ad_id else None,
+                "image_url": row.get("image_url"),
+                "video_url": row.get("video_url"),
+                "cta": row.get("cta"),
+                "impressions": row.get("impressions"),
+                "start_date": row.get("start_date_formatted") or row.get("first_shown"),
+                "end_date": row.get("end_date_formatted") or row.get("last_shown"),
+                "is_active": row.get("is_active") if platform == "facebook" else None,
+                "targeting_countries": [],
+                "platform_data": {},
             }
         )
 
