@@ -253,6 +253,52 @@ def update_insight_status(advertiser_name: str, platform: str, status: str):
         conn.close()
 
 
+def get_latest_insight(advertiser_name: str, platform: str) -> dict | None:
+    """Return the latest completed insight row for a competitor/platform, or None."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute(
+            """
+            SELECT id, advertiser_name, platform, ad_count, insights,
+                   ai_model, input_tokens, output_tokens, total_tokens,
+                   created_at
+            FROM competitor_insights
+            WHERE advertiser_name = %s AND platform = %s AND status = 'completed'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (advertiser_name, platform),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return dict(row)
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def fetch_advertisers_with_insights(platform: str) -> list[str]:
+    """Return distinct advertiser names that have a completed insight on a platform."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT DISTINCT advertiser_name
+            FROM competitor_insights
+            WHERE platform = %s AND status = 'completed'
+            ORDER BY advertiser_name
+            """,
+            (platform,),
+        )
+        return [row[0] for row in cursor.fetchall()]
+    finally:
+        cursor.close()
+        conn.close()
+
+
 def semantic_search_ads(
     query_embedding: np.ndarray,
     platform: str,

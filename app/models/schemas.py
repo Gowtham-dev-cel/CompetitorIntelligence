@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, constr
 
 
 class JobRequest(BaseModel):
@@ -107,3 +107,40 @@ class CompetitorInsight(BaseModel):
     ad_segmentation: AdSegmentation
     message_mapping: MessageMapping
     abm_signals: ABMSignals
+
+
+# ── Competitor Comparison schemas ──
+
+AdvertiserName = constr(min_length=1, max_length=255)
+
+
+class CompetitorComparisonRequest(BaseModel):
+    platform: Literal["linkedin", "google", "facebook"] = "linkedin"
+    advertiser_names: list[Annotated[str, AdvertiserName]] = Field(
+        ..., min_length=2, max_length=5
+    )
+
+
+class CompetitorSummary(BaseModel):
+    advertiser_name: str
+    ad_count: int
+    ai_model: str | None = None
+    generated_at: str | None = None
+    insights: CompetitorInsight
+
+
+class CompetitiveGap(BaseModel):
+    dimension: str
+    leader: str
+    laggard: str
+    note: str
+
+
+class CompetitorComparisonResponse(BaseModel):
+    platform: str
+    competitors_count: int
+    competitors: list[CompetitorSummary]
+    common_themes: list[str]
+    unique_themes: dict[str, list[str]]
+    shared_value_props: list[str]
+    competitive_gaps: list[CompetitiveGap]
